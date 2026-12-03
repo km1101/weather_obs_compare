@@ -34,6 +34,35 @@ def _unit_label(parameter: str) -> str:
 
 def time_series_overlay(df: pd.DataFrame, parameter: str) -> go.Figure:
     """One line per platform, shared time axis. The core "eyeball it" plot."""
+    if stats_mod.is_circular(parameter):
+        # Angles wrap at 0/360. A plain line would draw a false vertical
+        # stroke across the plot each time the value crosses north, so break
+        # the line wherever consecutive samples jump by more than 180 deg.
+        fig = go.Figure()
+        for platform, sub in df.sort_values("timestamp").groupby("platform"):
+            sub = sub[["timestamp", parameter]].dropna()
+            jump = sub[parameter].diff().abs() > 180
+            x = sub["timestamp"].astype("datetime64[ns]").tolist()
+            y = sub[parameter].tolist()
+            xs, ys = [], []
+            for i, (xi, yi) in enumerate(zip(x, y)):
+                if jump.iloc[i]:
+                    xs.append(xi)
+                    ys.append(None)
+                xs.append(xi)
+                ys.append(yi)
+            fig.add_trace(go.Scatter(
+                x=xs, y=ys, mode="lines+markers", name=platform,
+                marker=dict(size=3), connectgaps=False,
+            ))
+        fig.update_layout(
+            template=_TEMPLATE, title=f"{parameter} — time series overlay",
+            xaxis_title="Time", yaxis_title=_unit_label(parameter),
+            yaxis=dict(range=[0, 360], dtick=45),
+            hovermode="x unified", legend_title="Platform",
+        )
+        return fig
+
     fig = px.line(
         df.sort_values("timestamp"),
         x="timestamp", y=parameter, color="platform",
@@ -47,8 +76,14 @@ def time_series_overlay(df: pd.DataFrame, parameter: str) -> go.Figure:
 
 
 def difference_time_series(matched: pd.DataFrame, col_a: str, col_b: str, parameter: str) -> go.Figure:
-    """(B - A) over time. Flat around zero = good agreement, no drift."""
-    diff = matched[col_b] - matched[col_a]
+    """(B - A) over time. Flat around zero = good agreement, no drift.
+
+    For circular parameters (wind direction) the difference is the
+    shortest-arc angle in [-180, +180), so 359.5 vs 29 deg plots as 29.5,
+    not 330.5, and the y-axis is fixed to +/-180.
+    """
+    circular = stats_mod.is_circular(parameter)
+    diff = stats_mod.paired_difference(matched, col_a, col_b, parameter)
     fig = go.Figure()
     fig.add_trace(go.Scatter(
         x=matched["timestamp"], y=diff, mode="lines+markers",
@@ -57,9 +92,12 @@ def difference_time_series(matched: pd.DataFrame, col_a: str, col_b: str, parame
     fig.add_hline(y=0, line_dash="dash", line_color="gray")
     fig.update_layout(
         template=_TEMPLATE,
-        title=f"{parameter}: difference time series ({col_b} − {col_a})",
+        title=f"{parameter}: difference time series ({col_b} − {col_a})"
+              + (" — shortest-arc" if circular else ""),
         xaxis_title="Time", yaxis_title=f"Difference ({PARAMETER_UNITS.get(parameter, '')})",
     )
+    if circular:
+        fig.update_yaxes(range=[-180, 180], dtick=45)
     return fig
 
 
@@ -200,10 +238,15 @@ def scatter_comparison(matched: pd.DataFrame, col_a: str, col_b: str, parameter:
         hovertemplate=f"{col_a}: %{{x:.2f}}<br>{col_b}: %{{y:.2f}}<extra></extra>",
     ))
 
+    circular = stats_mod.is_circular(parameter)
     lo, hi = float(np.nanmin([a.min(), b.min()])), float(np.nanmax([a.max(), b.max()]))
+    if circular:
+        lo, hi = 0.0, 360.0
     fig.add_trace(go.Scatter(x=[lo, hi], y=[lo, hi], mode="lines", line=dict(dash="dash", color="gray"), name="1:1 line"))
 
-    if len(a) >= 2:
+    # A straight-line fit is not meaningful for angles (points near the
+    # 0/360 corners are really close to the 1:1 line), so skip it.
+    if len(a) >= 2 and not circular:
         slope, intercept, *_ = sp_stats.linregress(a, b)
         x_fit = np.array([lo, hi])
         fig.add_trace(go.Scatter(x=x_fit, y=slope * x_fit + intercept, mode="lines", line=dict(color="firebrick"), name=f"Fit (y={slope:.2f}x+{intercept:.2f})"))
@@ -213,13 +256,19 @@ def scatter_comparison(matched: pd.DataFrame, col_a: str, col_b: str, parameter:
         xaxis_title=_unit_label(col_a) if col_a in PARAMETER_UNITS else col_a,
         yaxis_title=col_b,
     )
+    if circular:
+        fig.update_xaxes(range=[0, 360], dtick=45)
+        fig.update_yaxes(range=[0, 360], dtick=45)
     return fig
 
 
 def bland_altman_plot(matched: pd.DataFrame, col_a: str, col_b: str, parameter: str) -> go.Figure:
-    mean_vals = (matched[col_a] + matched[col_b]) / 2
-    diff_vals = matched[col_b] - matched[col_a]
-    ba = stats_mod.bland_altman_stats(matched, col_a, col_b)
+    if stats_mod.is_circular(parameter):
+        mean_vals = stats_mod.circular_midpoint(matched[col_a], matched[col_b])
+    else:
+        mean_vals = (matched[col_a] + matched[col_b]) / 2
+    diff_vals = stats_mod.paired_difference(matched, col_a, col_b, parameter)
+    ba = stats_mod.bland_altman_stats(matched, col_a, col_b, parameter)
 
     fig = go.Figure()
     fig.add_trace(go.Scatter(x=mean_vals, y=diff_vals, mode="markers", marker=dict(size=5, opacity=0.5), name="Pairs"))
@@ -241,8 +290,13 @@ def residual_plot(matched: pd.DataFrame, col_a: str, col_b: str, parameter: str)
     b = matched[col_b].to_numpy(dtype=float)
     if len(a) < 2:
         return go.Figure()
-    slope, intercept, *_ = sp_stats.linregress(a, b)
-    residuals = b - (slope * a + intercept)
+    if stats_mod.is_circular(parameter):
+        # No linear fit on a circle: the residual is simply the
+        # shortest-arc difference B - A, plotted against A.
+        residuals = stats_mod.wrap_angle_diff(b - a)
+    else:
+        slope, intercept, *_ = sp_stats.linregress(a, b)
+        residuals = b - (slope * a + intercept)
 
     fig = go.Figure()
     fig.add_trace(go.Scatter(x=a, y=residuals, mode="markers", marker=dict(size=5, opacity=0.5)))

@@ -18,19 +18,98 @@ import pandas as pd
 from scipy import stats as sp_stats
 from sklearn.metrics import r2_score
 
-from .config import DIFF_OUTLIER_SIGMA, VALID_RANGES
+from .config import CIRCULAR_PARAMETERS, DIFF_OUTLIER_SIGMA, VALID_RANGES
 from ._pandas_compat import freq as _freq
+
+# ---------------------------------------------------------------------------
+# Circular (angular) helpers
+# ---------------------------------------------------------------------------
+# Wind direction (and COG) wrap around: 359.5 deg and 29 deg are 29.5 deg
+# apart, not 330.5. Plain subtraction, arithmetic means, standard deviations
+# and linear correlation are all wrong for such data, so every comparison
+# that involves a circular parameter goes through the helpers below.
+
+def _norm360(x: float) -> float:
+    """Normalise an angle to [0, 360), absorbing float noise (359.9999999999 -> 0.0)."""
+    out = round(float(x), 9) % 360.0
+    return 0.0 if out >= 360.0 else out
+
+
+def is_circular(parameter: str | None) -> bool:
+    """True if ``parameter`` is an angle in degrees (see config.CIRCULAR_PARAMETERS)."""
+    return parameter is not None and parameter in CIRCULAR_PARAMETERS
+
+
+def wrap_angle_diff(diff):
+    """Wrap an angular difference (degrees) into [-180, +180).
+
+    Works on scalars, NumPy arrays and pandas Series. Examples:
+        29 - 359.5   = -330.5  ->  +29.5
+        359.5 - 29   =  330.5  ->  -29.5
+    The sign keeps its meaning: positive = B is clockwise of A by the
+    shortest route round the circle.
+    """
+    return (diff + 180.0) % 360.0 - 180.0
+
+
+def paired_difference(matched: pd.DataFrame, col_a: str, col_b: str, parameter: str | None = None) -> pd.Series:
+    """B - A for matched pairs, wrapped to [-180, 180) when ``parameter`` is circular."""
+    diff = matched[col_b] - matched[col_a]
+    return wrap_angle_diff(diff) if is_circular(parameter) else diff
+
+
+def circular_mean(series: pd.Series) -> float:
+    """Mean direction in degrees [0, 360) via the mean of unit vectors."""
+    rad = np.deg2rad(series.dropna().to_numpy(dtype=float))
+    if rad.size == 0:
+        return np.nan
+    return _norm360(np.rad2deg(np.arctan2(np.sin(rad).mean(), np.cos(rad).mean())))
+
+
+def circular_std(series: pd.Series) -> float:
+    """Circular standard deviation in degrees: sqrt(-2 ln R), R = mean resultant length."""
+    rad = np.deg2rad(series.dropna().to_numpy(dtype=float))
+    if rad.size < 2:
+        return np.nan
+    r = np.hypot(np.sin(rad).mean(), np.cos(rad).mean())
+    r = min(max(r, 1e-12), 1.0)
+    return float(np.rad2deg(np.sqrt(-2.0 * np.log(r))))
+
+
+def circular_correlation(a: np.ndarray, b: np.ndarray) -> float:
+    """Jammalamadaka-SenGupta circular-circular correlation coefficient (-1..1).
+
+    The circular counterpart of Pearson r: it correlates the sines of each
+    angle's deviation from its own mean direction, so 359 deg and 1 deg
+    count as neighbours rather than opposites.
+    """
+    a_rad, b_rad = np.deg2rad(a), np.deg2rad(b)
+    a_bar = np.arctan2(np.sin(a_rad).mean(), np.cos(a_rad).mean())
+    b_bar = np.arctan2(np.sin(b_rad).mean(), np.cos(b_rad).mean())
+    sa, sb = np.sin(a_rad - a_bar), np.sin(b_rad - b_bar)
+    denom = np.sqrt((sa ** 2).sum() * (sb ** 2).sum())
+    return float((sa * sb).sum() / denom) if denom > 0 else np.nan
+
+
+def circular_midpoint(a: pd.Series, b: pd.Series) -> pd.Series:
+    """Point half-way between A and B along the shortest arc, in [0, 360)."""
+    return (a + wrap_angle_diff(b - a) / 2.0) % 360.0
 
 
 # ---------------------------------------------------------------------------
 # Descriptive statistics
 # ---------------------------------------------------------------------------
 
-def descriptive_stats(series: pd.Series) -> dict:
+def descriptive_stats(series: pd.Series, circular: bool = False) -> dict:
     """Standard univariate summary for a single platform/parameter.
 
     Percentiles are reported at 5/25/50/75/95 -- enough to see skew and
     tail behaviour without cluttering a summary table with every decile.
+
+    With ``circular=True`` (wind direction etc.) the mean and std are the
+    circular mean direction / circular standard deviation, and the
+    median/percentiles/min/max are taken on values re-centred on the mean
+    direction so a spread of 350..10 deg is not mistaken for 0..360.
     """
     clean = series.dropna()
     if clean.empty:
@@ -38,6 +117,28 @@ def descriptive_stats(series: pd.Series) -> dict:
             "count", "mean", "median", "std", "variance", "min", "max",
             "p05", "p25", "p50", "p75", "p95",
         ]}
+    if circular:
+        cmean = circular_mean(clean)
+        cstd = circular_std(clean)
+        centred = wrap_angle_diff(clean - cmean)  # deviations from mean direction
+
+        def back(x):
+            return _norm360(cmean + x)
+
+        return {
+            "count": int(clean.count()),
+            "mean": cmean,
+            "median": back(centred.median()),
+            "std": cstd,
+            "variance": cstd ** 2 if not np.isnan(cstd) else np.nan,
+            "min": back(centred.min()),
+            "max": back(centred.max()),
+            "p05": back(centred.quantile(0.05)),
+            "p25": back(centred.quantile(0.25)),
+            "p50": back(centred.quantile(0.50)),
+            "p75": back(centred.quantile(0.75)),
+            "p95": back(centred.quantile(0.95)),
+        }
     return {
         "count": int(clean.count()),
         "mean": clean.mean(),
@@ -58,7 +159,7 @@ def descriptive_stats_table(df: pd.DataFrame, parameter: str) -> pd.DataFrame:
     """Descriptive stats for every platform present, one row each."""
     rows = {}
     for platform, sub in df.groupby("platform"):
-        rows[platform] = descriptive_stats(sub[parameter])
+        rows[platform] = descriptive_stats(sub[parameter], circular=is_circular(parameter))
     return pd.DataFrame(rows).T
 
 
@@ -66,7 +167,7 @@ def descriptive_stats_table(df: pd.DataFrame, parameter: str) -> pd.DataFrame:
 # Pairwise comparison (matched timestamps)
 # ---------------------------------------------------------------------------
 
-def pairwise_comparison(matched: pd.DataFrame, col_a: str, col_b: str) -> dict:
+def pairwise_comparison(matched: pd.DataFrame, col_a: str, col_b: str, parameter: str | None = None) -> dict:
     """Agreement metrics between two matched series (A = reference-ish, B = test).
 
     The choice of which platform is "A" only matters for the sign of Bias
@@ -100,6 +201,30 @@ def pairwise_comparison(matched: pd.DataFrame, col_a: str, col_b: str) -> dict:
             "r_squared": np.nan, "slope": np.nan, "intercept": np.nan,
         }
 
+    if is_circular(parameter):
+        # Angles: use the shortest-arc difference, so 359.5 vs 29 is 29.5 deg.
+        # Bias/MAE/RMSE then describe real angular disagreement. Linear
+        # correlation, regression and "scatter index" (RMSE / mean) are
+        # meaningless on a circle, so Pearson r is replaced by the circular
+        # correlation coefficient and the others are left blank.
+        diff = wrap_angle_diff(b - a)
+        circ_r = circular_correlation(a, b)
+        return {
+            "n_pairs": n,
+            "bias": float(np.mean(diff)),
+            "mean_error": float(np.mean(diff)),
+            "mae": float(np.mean(np.abs(diff))),
+            "rmse": float(np.sqrt(np.mean(diff ** 2))),
+            "scatter_index": np.nan,
+            "pearson_r": circ_r,       # circular-circular correlation
+            "pearson_p": np.nan,
+            "spearman_rho": np.nan,
+            "spearman_p": np.nan,
+            "r_squared": circ_r ** 2 if not np.isnan(circ_r) else np.nan,
+            "slope": np.nan,
+            "intercept": np.nan,
+        }
+
     diff = b - a
     bias = float(np.mean(diff))
     mae = float(np.mean(np.abs(diff)))
@@ -130,7 +255,7 @@ def pairwise_comparison(matched: pd.DataFrame, col_a: str, col_b: str) -> dict:
     }
 
 
-def bland_altman_stats(matched: pd.DataFrame, col_a: str, col_b: str) -> dict:
+def bland_altman_stats(matched: pd.DataFrame, col_a: str, col_b: str, parameter: str | None = None) -> dict:
     """Bland-Altman limits of agreement for two matched series.
 
     Mean difference (bias) +/- 1.96 * SD of the differences brackets the
@@ -140,7 +265,7 @@ def bland_altman_stats(matched: pd.DataFrame, col_a: str, col_b: str) -> dict:
     agreement are different questions, which is exactly why Bland-Altman
     is included alongside Pearson/Spearman rather than instead of them.
     """
-    diff = (matched[col_b] - matched[col_a]).dropna()
+    diff = paired_difference(matched, col_a, col_b, parameter).dropna()
     mean_diff = diff.mean()
     sd_diff = diff.std(ddof=1)
     return {
@@ -177,7 +302,7 @@ def pairwise_comparison_table(
             df, platform_a, platform_b, parameter,
             tolerance_minutes=tolerance_minutes, method=match_method,
         )
-        metrics = pairwise_comparison(matched, platform_a, platform_b)
+        metrics = pairwise_comparison(matched, platform_a, platform_b, parameter)
         rows.append({
             "Parameter": parameter,
             "Unit": PARAMETER_UNITS.get(parameter, ""),
@@ -226,7 +351,7 @@ def periodic_stats(df: pd.DataFrame, parameter: str, freq: str) -> pd.DataFrame:
     return out
 
 
-def drift_over_time(matched: pd.DataFrame, col_a: str, col_b: str) -> dict:
+def drift_over_time(matched: pd.DataFrame, col_a: str, col_b: str, parameter: str | None = None) -> dict:
     """Linear trend in (B - A) over time -- is the disagreement growing?
 
     Fits difference ~ time (time in days since first sample) and returns
@@ -239,7 +364,7 @@ def drift_over_time(matched: pd.DataFrame, col_a: str, col_b: str) -> dict:
 
     t0 = matched["timestamp"].min()
     days = (matched["timestamp"] - t0).dt.total_seconds() / 86400.0
-    diff = matched[col_b] - matched[col_a]
+    diff = paired_difference(matched, col_a, col_b, parameter)
 
     valid = diff.notna()
     if valid.sum() < 2:
@@ -274,7 +399,8 @@ def detect_range_violations(df: pd.DataFrame, parameter: str) -> pd.Series:
 
 
 def detect_diff_outliers(
-    matched: pd.DataFrame, col_a: str, col_b: str, sigma: float = DIFF_OUTLIER_SIGMA
+    matched: pd.DataFrame, col_a: str, col_b: str, sigma: float = DIFF_OUTLIER_SIGMA,
+    parameter: str | None = None,
 ) -> pd.Series:
     """Boolean mask: matched-pair differences beyond ``sigma`` std devs.
 
@@ -283,14 +409,14 @@ def detect_diff_outliers(
     reading on one side (or a timestamp mismatch that slipped through
     alignment) rather than genuine measurement variability.
     """
-    diff = matched[col_b] - matched[col_a]
+    diff = paired_difference(matched, col_a, col_b, parameter)
     mean, sd = diff.mean(), diff.std(ddof=1)
     if sd == 0 or np.isnan(sd):
         return pd.Series(False, index=matched.index)
     return (diff - mean).abs() > sigma * sd
 
 
-def detect_spikes(series: pd.Series, sigma: float = DIFF_OUTLIER_SIGMA) -> pd.Series:
+def detect_spikes(series: pd.Series, sigma: float = DIFF_OUTLIER_SIGMA, circular: bool = False) -> pd.Series:
     """Boolean mask: single-point spikes via first-difference z-score.
 
     A spike is a point that jumps sharply from its immediate neighbour and
@@ -300,6 +426,9 @@ def detect_spikes(series: pd.Series, sigma: float = DIFF_OUTLIER_SIGMA) -> pd.Se
     absolute level would, but catches transient sensor glitches much better.
     """
     diffs = series.diff()
+    if circular:
+        # A step from 359 to 1 deg is a 2 deg change, not a 358 deg spike.
+        diffs = wrap_angle_diff(diffs)
     mean, sd = diffs.mean(), diffs.std(ddof=1)
     if sd == 0 or np.isnan(sd):
         return pd.Series(False, index=series.index)
@@ -416,6 +545,11 @@ def apply_outlier_filter(
     removed_counts = {}
     for col in columns:
         if col not in out.columns or out[col].notna().sum() == 0:
+            continue
+        # IQR / z-score / Hampel all assume values on a line. Applied to an
+        # angle they would flag perfectly valid readings near the 0/360
+        # wrap, so circular parameters are left untouched by this filter.
+        if is_circular(col):
             continue
         mask = out.groupby(group_by)[col].transform(lambda s: mask_fn(s, threshold))
         mask = mask.fillna(False).astype(bool)
