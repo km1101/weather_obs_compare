@@ -190,24 +190,14 @@ else:
 st.sidebar.subheader("Platforms")
 selected_platforms = st.sidebar.multiselect(
     "Platforms to compare", options=all_platforms,
-    # default=all_platforms[: min(4, len(all_platforms))],
-    default=[all_platforms[i] for i in [0, 2] if i < len(all_platforms)],
-    help="Add more platforms",
+    default=all_platforms[: min(2, len(all_platforms))],
+    help="Add more platforms any time — nothing here is hard-coded to a specific buoy pair or parameter.",
 )
 
 st.sidebar.subheader("Parameters")
 selected_params = st.sidebar.multiselect(
     "Parameter(s)", options=ordered_params,
-    default=[
-        ordered_params[0],
-        ordered_params[1],
-        ordered_params[2],
-        ordered_params[3],
-        ordered_params[4],
-        ordered_params[5],
-        ordered_params[6],
-        ordered_params[7],
-    ] if ordered_params else [],
+    default=[ordered_params[0]] if ordered_params else [],
 )
 
 st.sidebar.subheader("Timestamp matching")
@@ -271,7 +261,7 @@ if not selected_params:
 
 param = selected_params[0]  # primary parameter driving single-parameter views below
 
-st.title("🌦️ Hourly Observations Comparison on Channel Site ")
+st.title("🌦️ Weather Platform Comparison Dashboard")
 st.caption(
     f"{len(filtered):,} readings · "
     f"{start_date.strftime(DATE_FMT)} – {end_date.strftime(DATE_FMT)} · "
@@ -307,6 +297,24 @@ tabs = st.tabs([
 # Summary tab
 # ---------------------------------------------------------------------------
 with tabs[0]:
+    st.subheader("Descriptive statistics")
+    multi_rows = []
+    for p in selected_params:
+        for platform, sub in filtered.groupby("platform"):
+            row = stats_mod.descriptive_stats(sub[p], circular=stats_mod.is_circular(p))
+            row["parameter"] = p
+            row["platform"] = platform
+            multi_rows.append(row)
+    df_summary = pd.DataFrame(multi_rows)
+
+    # Put parameter first and platform second.
+    cols = ["parameter", "platform"] + [
+        c for c in df_summary.columns if c not in ["parameter", "platform"]
+    ]
+    df_summary = df_summary[cols]
+
+    st.dataframe(df_summary.style.format(precision=3), use_container_width=True, hide_index=True)
+
     if pair_ready:
         matched = get_matched(param)
         st.subheader(f"Pairwise agreement — {platform_b} vs {platform_a}")
@@ -331,30 +339,21 @@ with tabs[0]:
                 use_container_width=True, hide_index=True,
             )
 
-            ba = stats_mod.bland_altman_stats(matched, platform_a, platform_b)
-            drift = stats_mod.drift_over_time(matched, platform_a, platform_b)
+            circ_selected = [p for p in selected_params if stats_mod.is_circular(p)]
+            if circ_selected:
+                st.caption(
+                    f"Circular parameter(s): {', '.join(circ_selected)}. Bias/MAE/RMSE use the shortest-arc "
+                    "difference (−180° to +180°), 'Pearson r' is the circular correlation coefficient, "
+                    "and Scatter Index is not defined."
+                )
+
+            ba = stats_mod.bland_altman_stats(matched, platform_a, platform_b, param)
+            drift = stats_mod.drift_over_time(matched, platform_a, platform_b, param)
             st.caption(
                 f"{param}: Bland–Altman limits of agreement {ba['loa_lower']:.3f} to {ba['loa_upper']:.3f} "
                 f"(mean diff {ba['mean_diff']:.3f} ± 1.96 SD) · "
                 f"drift {drift['drift_per_day']:.4f} units/day (p = {drift['p_value']:.4f})"
             )
-        st.subheader("Descriptive statistics")
-        multi_rows = []
-        for p in selected_params:
-            for platform, sub in filtered.groupby("platform"):
-                row = stats_mod.descriptive_stats(sub[p])
-                row["parameter"] = p
-                row["platform"] = platform
-                multi_rows.append(row)
-        df_summary = pd.DataFrame(multi_rows)
-
-        # Put parameter first and platform second.
-        cols = ["parameter", "platform"] + [
-            c for c in df_summary.columns if c not in ["parameter", "platform"]
-        ]
-        df_summary = df_summary[cols]
-
-        st.dataframe(df_summary.style.format(precision=3), use_container_width=True, hide_index=True)
 
 
 # ---------------------------------------------------------------------------
@@ -376,7 +375,10 @@ with tabs[1]:
                 st.plotly_chart(plotting.difference_time_series(matched, platform_a, platform_b, ts_param), use_container_width=True)
             with c2:
                 window = st.select_slider("Rolling window", options=["1H", "3H", "6H", "12H", "1D", "3D", "7D"], value="6H")
-                series = matched.set_index("timestamp")[platform_b] - matched.set_index("timestamp")[platform_a]
+                series = pd.Series(
+                    stats_mod.paired_difference(matched, platform_a, platform_b, ts_param).to_numpy(),
+                    index=matched["timestamp"],
+                )
                 st.plotly_chart(plotting.rolling_stats_plot(series, f"{ts_param} difference", window=window), use_container_width=True)
 
     st.plotly_chart(plotting.monthly_summary_plot(filtered, ts_param), use_container_width=True)
@@ -420,7 +422,7 @@ with tabs[3]:
             st.info("No matched pairs for the current selection.")
         else:
             if outlier_mode != "Show all":
-                mask = stats_mod.detect_diff_outliers(matched, platform_a, platform_b)
+                mask = stats_mod.detect_diff_outliers(matched, platform_a, platform_b, parameter=agreement_param)
                 if outlier_mode == "Exclude outliers":
                     matched = matched[~mask]
                 # "Highlight" is handled visually within scatter/BA below via a colour column.
@@ -430,8 +432,8 @@ with tabs[3]:
             with c2:
                 st.plotly_chart(plotting.bland_altman_plot(matched, platform_a, platform_b, agreement_param), use_container_width=True)
             st.plotly_chart(plotting.residual_plot(matched, platform_a, platform_b, agreement_param), use_container_width=True)
-        
-        if len(selected_params) > 10:
+
+        if len(selected_params) > 1:
             st.subheader("Correlation matrix across parameters")
             corr_platform = st.selectbox("Platform for correlation matrix", ["(pooled)"] + selected_platforms)
             st.plotly_chart(
@@ -441,7 +443,7 @@ with tabs[3]:
                 ),
                 use_container_width=True,
             )
-        
+
         st.subheader("Platform × time heatmap")
         heat_freq = st.select_slider("Bucket size", options=["1H", "6H", "1D", "1W"], value="1D")
         st.plotly_chart(plotting.platform_heatmap(filtered, agreement_param, freq=heat_freq), use_container_width=True)
@@ -479,7 +481,7 @@ with tabs[4]:
     st.subheader("Spike detection (single-point jumps)")
     spike_platform = st.selectbox("Platform", selected_platforms, key="spike_platform")
     spike_series = filtered[filtered["platform"] == spike_platform].set_index("timestamp")[dq_param].dropna()
-    spikes = stats_mod.detect_spikes(spike_series)
+    spikes = stats_mod.detect_spikes(spike_series, circular=stats_mod.is_circular(dq_param))
     st.write(f"{int(spikes.sum())} spike(s) detected for {spike_platform} / {dq_param}.")
     if spikes.any():
         st.dataframe(spike_series[spikes].rename("value").reset_index(), use_container_width=True)
@@ -488,7 +490,7 @@ with tabs[4]:
         st.subheader("Extreme differences (matched-pair outliers)")
         matched_full = get_matched(dq_param)
         if not matched_full.empty:
-            diff_mask = stats_mod.detect_diff_outliers(matched_full, platform_a, platform_b)
+            diff_mask = stats_mod.detect_diff_outliers(matched_full, platform_a, platform_b, parameter=dq_param)
             st.write(f"{int(diff_mask.sum())} extreme difference(s) out of {len(matched_full)} matched pairs.")
             if diff_mask.any():
                 st.dataframe(matched_full[diff_mask], use_container_width=True)
@@ -513,7 +515,7 @@ with tabs[5]:
     if pair_ready:
         matched = get_matched(param)
         if not matched.empty:
-            metrics = stats_mod.pairwise_comparison(matched, platform_a, platform_b)
+            metrics = stats_mod.pairwise_comparison(matched, platform_a, platform_b, param)
             metrics_df = pd.DataFrame([metrics])
             st.download_button(
                 "Download pairwise comparison metrics (CSV)",
